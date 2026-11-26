@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Farm Stock">
+<meta name="theme-color" content="#14532d">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon.png">
+<title>Farm Stock</title>
+<style>
+:root{--bg:#f2f5f1;--card:#fff;--tx:#14201a;--mut:#66756c;--ln:#e1e8e2;--g:#15803d;--gd:#14532d;--red:#c2410c;--soft:#e7f3ea}
+@media(prefers-color-scheme:dark){:root{--bg:#0c120e;--card:#161f19;--tx:#eaf2ec;--mut:#93a499;--ln:#28362d;--g:#22a355;--soft:#1d2f23;--red:#fb923c}}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.4 -apple-system,system-ui,sans-serif;padding-bottom:calc(90px + env(safe-area-inset-bottom))}
+header{background:linear-gradient(135deg,#14532d,#16a34a);color:#fff;padding:calc(env(safe-area-inset-top) + 18px) 18px 22px;border-radius:0 0 24px 24px}
+h1{margin:0;font-size:26px}header p{margin:2px 0 0;opacity:.85}
+main{padding:14px;max-width:700px;margin:auto}
+h2{font-size:17px;margin:20px 2px 8px}
+.card{background:var(--card);border:1px solid var(--ln);border-radius:16px;padding:13px 14px;margin-bottom:9px;box-shadow:0 2px 8px #0000000a}
+.row{display:flex;justify-content:space-between;gap:10px;align-items:center}.tap{cursor:pointer}
+.mut{color:var(--mut);font-size:13px}.warn{color:var(--red);font-weight:600}.num{font-weight:700;text-align:right;white-space:nowrap}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:9px}.grid .card{margin:0}.big{font-size:22px;font-weight:700}
+button,input,select,textarea{font:inherit;font-size:16px}
+button{border:0;border-radius:12px;padding:12px 14px;background:var(--g);color:#fff;font-weight:600;cursor:pointer}
+button.alt{background:var(--soft);color:var(--tx)}button.del{background:transparent;color:var(--red)}
+input,select,textarea{width:100%;min-width:0;padding:11px;border:1px solid var(--ln);border-radius:11px;background:var(--card);color:var(--tx)}
+label{display:block;font-size:13px;color:var(--mut);margin:11px 0 4px}
+nav{position:fixed;bottom:0;left:0;right:0;display:flex;background:var(--card);border-top:1px solid var(--ln);padding:6px 4px calc(6px + env(safe-area-inset-bottom))}
+nav button{flex:1;background:none;color:var(--mut);font-size:11px;padding:4px}nav span{display:block;font-size:21px}nav .on{color:var(--g)}
+dialog{border:0;border-radius:22px 22px 0 0;background:var(--bg);color:var(--tx);width:100%;max-width:700px;max-height:92dvh;margin:auto auto 0;padding:16px 16px calc(24px + env(safe-area-inset-bottom))}
+dialog::backdrop{background:#0008}
+.chips{display:flex;gap:7px;overflow-x:auto;padding:9px 0}.chips button{white-space:nowrap;padding:7px 12px;font-size:13px}
+</style>
+</head>
+<body>
+<header><h1 id="title">Farm Stock</h1><p id="sub"></p></header>
+<main id="main"></main>
+<nav id="nav"></nav>
+<dialog id="dlg"></dialog>
+<script>
+const KEY='farmstock.v1';
+const CATS=['Fertilizer','Pesticide','Fungicide','Herbicide','Seed','Equipment','Fuel','Other'];
+const UNITS=['kg','g','L','ml','bag','bottle','packet','pcs','drum'];
+const SOURCES=['Vendor purchase','Personal expense','Farm / company supply','Free sample','Opening stock (pichla carry over)'];
+const TYPES={in:'Stock aya',use:'Istemal',issue:'Equipment issue',ret:'Equipment wapsi',waste:'Zaya / kharab / vendor return',plus:'Adjustment (+)',minus:'Adjustment (−)'};
+const SIGN={in:1,use:-1,issue:-1,ret:1,waste:-1,plus:1,minus:-1};
+const blank=()=>({items:[],tx:[],seasons:[],lastBackup:''});
+let db=blank(),loadError=false;
+try{const s=localStorage.getItem(KEY);if(s)db={...blank(),...JSON.parse(s)}}catch(e){loadError=true}
+let tab='home',q='',cat='',season='',hq='';
+const $=s=>document.querySelector(s);
+const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,7);
+const today=()=>{const d=new Date();return new Date(d-d.getTimezoneOffset()*6e4).toISOString().slice(0,10)};
+const r=n=>Math.round((n+Number.EPSILON)*1000)/1000;
+const fmt=n=>r(n).toLocaleString('en-PK',{maximumFractionDigits:3});
+const rs=n=>'Rs '+Math.round(n).toLocaleString('en-PK');
+const item=id=>db.items.find(i=>i.id===id);
+const stock=(id,list=db.tx)=>r(list.filter(t=>t.item===id).reduce((a,t)=>a+SIGN[t.type]*t.qty,0));
+const sorted=list=>[...list].sort((a,b)=>a.date.localeCompare(b.date)||a.at-b.at);
+/* Replays history so stock (and equipment issued out) never goes below zero */
+function problem(list){
+  const bal={},out={};
+  for(const t of sorted(list)){
+    bal[t.item]=r((bal[t.item]||0)+SIGN[t.type]*t.qty);
+    if(t.type==='issue')out[t.item]=r((out[t.item]||0)+t.qty);
+    if(t.type==='ret')out[t.item]=r((out[t.item]||0)-t.qty);
+    if(bal[t.item]<0)return t.date+' ko stock kam par raha hai ('+item(t.item).name+'). Pehle stock-in ya tareekh check karein.';
+    if(out[t.item]<0)return t.date+' ko wapsi, issue ki hui quantity se zyada hai.';
+  }
+  return '';
+}
+function save(next){
+  try{localStorage.setItem(KEY,JSON.stringify(next));db=next;return true}
+  catch(e){alert('Save nahi hua. Phone ki storage / Private mode check karein.');return false}
+}
+/* Weighted average of all priced stock-in up to a date */
+function avgRate(id,date){
+  const p=db.tx.filter(t=>t.item===id&&t.type==='in'&&t.rate>0&&t.date<=date);
+  const n=p.reduce((a,t)=>a+t.qty,0);
+  return n?p.reduce((a,t)=>a+t.qty*t.rate,0)/n:0;
+}
+function alerts(){
+  const soon=new Date(Date.now()+60*864e5).toISOString().slice(0,10),a=[];
+  db.items.forEach(i=>{const s=stock(i.id);
+    if(i.min>0&&s<=i.min)a.push([i.id,i.name,'Low stock: '+fmt(s)+' '+i.unit]);
+    if(s>0)db.tx.filter(t=>t.item===i.id&&t.expiry&&t.expiry<=soon).forEach(t=>a.push([i.id,i.name,(t.expiry<today()?'Expired lot: ':'Expiry qareeb: ')+t.expiry+(t.batch?' · batch '+t.batch:'')+' (baqi hai ya nahi, check karein)']));
+  });
+  return a;
+}
+const empty=m=>'<div class="card mut">'+m+'</div>';
+function itemCard(i){const s=stock(i.id),low=i.min>0&&s<=i.min;
+  return `<div class="card row tap" data-act="detail" data-id="${i.id}"><div><b>${esc(i.name)}</b><div class="mut">${esc(i.cat)}${i.active?' · '+esc(i.active):''}</div></div><div class="num ${low?'warn':''}">${fmt(s)} ${esc(i.unit)}</div></div>`}
+function txCard(t){const i=item(t.item);
+  const bits=[t.source,t.vendor,t.useFor&&t.useFor+': '+t.target,t.plot,t.person].filter(Boolean).join(' · ');
+  return `<div class="card row tap" data-act="edittx" data-id="${t.id}"><div><b>${esc(i.name)}</b><div class="mut">${esc(t.date)} · ${TYPES[t.type]}</div><div class="mut">${esc(bits)}</div></div><div class="num ${SIGN[t.type]<0?'warn':''}">${SIGN[t.type]>0?'+':'−'}${fmt(t.qty)} ${esc(i.unit)}</div></div>`}
+function group(list,key,val){const m={};list.forEach(t=>{const k=key(t);m[k]=(m[k]||0)+val(t)});return Object.entries(m).sort((a,b)=>b[1]-a[1])}
+const lines=g=>g.length?'<div class="card">'+g.map(([k,v])=>`<div class="row"><span>${esc(k)}</span><b class="num">${rs(v)}</b></div>`).join('')+'</div>':empty('Abhi koi record nahi');
+function period(){const s=db.seasons.find(x=>x.id===season);return s||{name:'Tamam record',from:'0000-01-01',to:'9999-12-31'}}
+function reportRows(){const p=period();
+  return db.items.map(i=>{const mine=db.tx.filter(t=>t.item===i.id),inP=mine.filter(t=>t.date>=p.from&&t.date<=p.to);
+    const sum=(...k)=>r(inP.filter(t=>k.includes(t.type)).reduce((a,t)=>a+t.qty,0));
+    const open=stock(i.id,mine.filter(t=>t.date<p.from)),close=stock(i.id,mine.filter(t=>t.date<=p.to));
+    return {i,open,in:sum('in'),use:sum('use'),waste:sum('waste'),equip:r(sum('ret')-sum('issue')),adj:r(sum('plus')-sum('minus')),close}
+  }).filter(x=>x.open||x.close||db.tx.some(t=>t.item===x.i.id&&t.date>=p.from&&t.date<=p.to))}
+function render(){
+  const names={home:'Farm Stock',stock:'Stock',history:'History',reports:'Reports',more:'Settings'};
+  $('#title').textContent=names[tab];$('#sub').textContent=db.items.length+' items · '+db.tx.length+' entries';
+  $('#nav').innerHTML=[['home','🏠','Home'],['stock','📦','Stock'],['history','🧾','History'],['reports','📊','Reports'],['more','⚙️','Settings']].map(([k,e,n])=>`<button class="${tab===k?'on':''}" data-act="tab" data-id="${k}"><span>${e}</span>${n}</button>`).join('');
+  let h='';
+  if(loadError)h=empty('<span class="warn">Saved data parha nahi gaya. Nayi entry na karein; backup restore karein.</span>');
+  if(tab==='home'){
+    const a=alerts();
+    h+=`<div class="grid"><button data-act="newtx" data-id="in">＋ Stock aya</button><button data-act="newtx" data-id="use">🌱 Istemal</button><button class="alt" data-act="newitem">Naya item</button><button class="alt" data-act="newtx" data-id="issue">🔧 Equipment / other</button></div>`;
+    if(!db.items.length)h+=empty('Shuru karein: <b>Naya item</b> banayein, phir <b>Stock aya</b> mein entry karein.');
+    if(db.tx.length&&(!db.lastBackup||Date.now()-Date.parse(db.lastBackup)>7*864e5))h+='<div class="card tap warn" data-act="tab" data-id="more">⚠️ Backup lena baqi hai</div>';
+    h+='<h2>Alerts</h2>'+(a.length?a.map(x=>`<div class="card tap" data-act="detail" data-id="${x[0]}"><b>${esc(x[1])}</b><div class="warn">${esc(x[2])}</div></div>`).join(''):empty('Koi alert nahi'));
+    h+='<h2>Recent entries</h2>'+(db.tx.length?sorted(db.tx).reverse().slice(0,5).map(txCard).join(''):empty('Abhi koi entry nahi'));
+  }
+  if(tab==='stock'){
+    h+=`<input id="q" placeholder="🔍 Item ya active ingredient" value="${esc(q)}"><div class="chips">${['',...CATS].map(c=>`<button class="${cat===c?'':'alt'}" data-act="cat" data-id="${c}">${c||'All'}</button>`).join('')}</div><button data-act="newitem">＋ Naya item</button><div id="list" style="margin-top:10px">${stockList()}</div>`;
+  }
+  if(tab==='history')h+=`<input id="hq" placeholder="🔍 Crop, trial, vendor, plot, date..." value="${esc(hq)}"><div id="list" style="margin-top:10px">${histList()}</div>`;
+  if(tab==='reports'){
+    const p=period(),inP=db.tx.filter(t=>t.date>=p.from&&t.date<=p.to),uses=inP.filter(t=>t.type==='use'),buys=inP.filter(t=>t.type==='in'&&t.rate>0);
+    const cost=t=>t.qty*avgRate(t.item,t.date);
+    h+=`<select id="season"><option value="">Tamam record</option>${db.seasons.map(s=>`<option value="${s.id}" ${s.id===season?'selected':''}>${esc(s.name)}</option>`).join('')}</select><div class="grid" style="margin-top:9px"><button class="alt" data-act="newseason">＋ Season</button><button class="alt" data-act="csvreport">⬇️ Stock report CSV</button></div>`;
+    if(season)h+='<button class="del" data-act="delseason">Ye season hatayein (entries rahengi)</button>';
+    h+='<h2>Stock aur carry over</h2>'+(reportRows().map(x=>`<div class="card"><div class="row"><b>${esc(x.i.name)}</b><b class="num">Closing ${fmt(x.close)} ${esc(x.i.unit)}</b></div><div class="mut">Carry in ${fmt(x.open)} · Aya ${fmt(x.in)} · Use ${fmt(x.use)} · Zaya/return ${fmt(x.waste)}${x.equip?' · Equipment net '+fmt(x.equip):''}${x.adj?' · Adjust '+fmt(x.adj):''}</div></div>`).join('')||empty('Abhi koi record nahi'));
+    h+='<h2>Crop-wise kharcha</h2>'+lines(group(uses.filter(t=>t.useFor==='Crop'),t=>t.target,cost));
+    h+='<h2>Trial-wise kharcha</h2>'+lines(group(uses.filter(t=>t.useFor==='Trial'),t=>t.target,cost));
+    h+='<h2>Doosra istemal</h2>'+lines(group(uses.filter(t=>t.useFor==='General'),t=>t.target,cost));
+    h+='<h2>Kharidari: source-wise</h2>'+lines(group(buys,t=>t.source,t=>t.qty*t.rate));
+    h+='<h2>Vendor-wise</h2>'+lines(group(buys.filter(t=>t.vendor),t=>t.vendor,t=>t.qty*t.rate));
+    h+='<h2>Baqaya / reimbursement (aaj tak)</h2>'+lines(group(db.tx.filter(t=>t.type==='in'&&t.rate>0&&t.pay==='Pending'),t=>t.source==='Personal expense'?'Wapas lena: '+(t.person||'naam nahi'):'Dena: '+(t.vendor||t.source),t=>t.qty*t.rate));
+    h+='<p class="mut">Kharcha us tareekh tak ki weighted average kharid rate se andaza hai (FIFO nahi). Jis stock ki rate nahi likhi, wo average mein shamil nahi.</p>';
+  }
+  if(tab==='more')h+=`<div class="card"><b>Backup</b><p class="mut">Data sirf isi phone par save hota hai. Har hafte backup lein aur Files / iCloud Drive mein rakhein.<br>Aakhri backup: ${db.lastBackup?esc(db.lastBackup.slice(0,10)):'kabhi nahi'}</p><div class="grid"><button data-act="backup">Backup lein</button><button class="alt" data-act="restore">Restore</button></div><input type="file" id="file" accept=".json,application/json" hidden></div><div class="card"><b>Excel export</b><p class="mut">Tamam entries CSV mein.</p><button data-act="csvtx">History CSV</button></div>`;
+  $('#main').innerHTML=h;
+}
+function stockList(){const l=db.items.filter(i=>(!cat||i.cat===cat)&&(i.name+' '+(i.active||'')).toLowerCase().includes(q.toLowerCase()));return l.map(itemCard).join('')||empty('Koi item nahi mila')}
+function histList(){const l=sorted(db.tx).reverse().filter(t=>(Object.values(t).join(' ')+' '+item(t.item).name+' '+TYPES[t.type]).toLowerCase().includes(hq.toLowerCase()));return l.map(txCard).join('')||empty('Koi entry nahi mili')}
+/* Forms */
+function field([k,label,type,opts,req],v){
+  const a=`name="${k}" ${req?'required':''}`;let c;
+  if(type==='select')c=`<select ${a}>${opts.map(o=>{const[val,txt]=Array.isArray(o)?o:[o,o];return `<option value="${esc(val)}" ${val===v?'selected':''}>${esc(txt)}</option>`}).join('')}</select>`;
+  else if(type==='area')c=`<textarea ${a}>${esc(v)}</textarea>`;
+  else{const known=['vendor','target','plot','person'].includes(k)?[...new Set(db.tx.map(t=>t[k]).filter(Boolean))]:null;
+    c=`<input ${a} type="${type}" ${type==='number'?'step="any" min="0" inputmode="decimal"':''} value="${esc(v)}" ${known?`list="dl-${k}" autocomplete="off"`:''}>`+(known?`<datalist id="dl-${k}">${known.map(x=>`<option value="${esc(x)}">`).join('')}</datalist>`:'')}
+  return `<div data-f="${k}"><label>${label}${req?' *':''}</label>${c}</div>`;
+}
+function form(title,fields,data,onSave,onDelete){
+  const d=$('#dlg');
+  d.innerHTML=`<form><div class="row"><h2>${title}</h2><button type="button" class="alt" id="x">✕</button></div>${fields.map(f=>field(f,data[f[0]]??'')).join('')}<p class="mut" id="hint"></p><button style="width:100%">Save</button>${onDelete?'<button type="button" class="del" id="rm" style="width:100%">Delete</button>':''}</form>`;
+  $('#x').onclick=()=>d.close();if(onDelete)$('#rm').onclick=onDelete;
+  d.querySelector('form').onsubmit=e=>{e.preventDefault();const o=Object.fromEntries(new FormData(e.target));for(const k in o)o[k]=o[k].trim();
+    if(fields.some(f=>f[4]&&!o[f[0]]))return alert('* wale khane bharein');
+    if(onSave(o)){d.close();render()}};
+  if(!d.open)d.showModal();d.scrollTop=0;
+}
+function itemForm(old){
+  form(old?'Item edit':'Naya item',[['name','Item name','text',0,1],['cat','Category','select',CATS],['unit','Unit (stock isi mein ginein)','select',UNITS],['active','Active ingredient / grade / model','text'],['company','Company / brand','text'],['min','Low stock alert is quantity par','number'],['location','Store / rakhne ki jagah','text'],['notes','Notes','area']],old||{},o=>{
+    o.min=+o.min||0;
+    if(db.items.some(i=>i.id!==old?.id&&i.name.toLowerCase()===o.name.toLowerCase()&&(i.company||'').toLowerCase()===o.company.toLowerCase()))return alert('Ye item pehle se mojood hai'),false;
+    if(old&&o.unit!==old.unit&&db.tx.some(t=>t.item===old.id))return alert('Entries ke baad unit change nahi ho sakta'),false;
+    return save({...db,items:old?db.items.map(i=>i.id===old.id?{...old,...o}:i):[...db.items,{...o,id:uid()}]});
+  },old&&(()=>{if(db.tx.some(t=>t.item===old.id))return alert('Is item ki entries hain, pehle wo delete karein.');if(confirm('Item delete karein?')&&save({...db,items:db.items.filter(i=>i.id!==old.id)})){$('#dlg').close();render()}}));
+}
+function txForm(type,old,itemId){
+  if(!db.items.length)return alert('Pehle "Naya item" banayein');
+  const f=[['item','Item','select',db.items.map(i=>[i.id,i.name+(i.company?' ('+i.company+')':'')+' — '+fmt(stock(i.id))+' '+i.unit]),1],['type','Entry type','select',Object.entries(TYPES),1],['date','Tareekh','date',0,1],['qty','Quantity','number',0,1],
+  ['source','Kahan se aya','select',SOURCES],['vendor','Vendor name','text'],['rate','Rate per unit (Rs)','number'],['pay','Payment / reimbursement','select',['Paid','Pending','Not applicable']],['invoice','Invoice / bill no.','text'],['batch','Batch no.','text'],['expiry','Expiry date','date'],
+  ['useFor','Kis liye','select',['Crop','Trial','General']],['target','Crop / trial / kaam ka naam','text'],['plot','Field / plot / block','text'],['area','Area (acre)','number'],['stage','Crop stage','text'],['method','Application method','text'],['purpose','Maqsad (disease, pest, nutrition)','text'],
+  ['person','Naam (kharcha kis ne kia / kis ko diya / kis ne use kia)','text'],['notes','Notes','area']];
+  const data=old||{type,item:itemId||db.items[0].id,date:today()};
+  const show={in:['source','vendor','rate','pay','invoice','batch','expiry','person'],use:['useFor','target','plot','area','stage','method','purpose','person','batch'],issue:['target','plot','person'],ret:['person'],waste:['vendor','batch','person']};
+  const extras=['source','vendor','rate','pay','invoice','batch','expiry','useFor','target','plot','area','stage','method','purpose','person'];
+  form(old?'Entry edit':'Nayi entry',f,data,o=>{
+    extras.forEach(k=>{if(!(show[o.type]||[]).includes(k))o[k]=''});
+    o.qty=+o.qty;o.rate=+o.rate||0;o.area=+o.area||0;
+    if(!(o.qty>0))return alert('Quantity zero se zyada likhein'),false;
+    if(o.type==='use'&&!o.target)return alert('Crop / trial / kaam ka naam likhein'),false;
+    if(o.source==='Vendor purchase'&&!o.vendor)return alert('Vendor name likhein'),false;
+    if(['issue','ret'].includes(o.type)&&item(o.item).cat!=='Equipment')return alert('Issue / wapsi sirf Equipment category ke liye hai'),false;
+    const t={...o,id:old?.id||uid(),at:old?.at||Date.now()};
+    const list=old?db.tx.map(x=>x.id===old.id?t:x):[...db.tx,t];
+    const err=problem(list);if(err)return alert(err),false;
+    return save({...db,tx:list});
+  },old&&(()=>{const list=db.tx.filter(x=>x.id!==old.id),err=problem(list);if(err)return alert('Delete nahi ho sakti. '+err);if(confirm('Entry delete karein?')&&save({...db,tx:list})){$('#dlg').close();render()}}));
+  const sync=()=>{const fm=$('#dlg form'),ty=fm.elements.type.value,i=item(fm.elements.namedItem('item').value);
+    extras.forEach(k=>fm.querySelector(`[data-f="${k}"]`).hidden=!(show[ty]||[]).includes(k));
+    const qty=+fm.elements.qty.value||0,ar=+fm.elements.area.value||0,rate=+fm.elements.rate.value||0;
+    $('#hint').textContent='Unit: '+i.unit+' · Mojooda stock: '+fmt(stock(i.id))+(ty==='use'&&qty&&ar?' · Per acre: '+fmt(qty/ar)+' '+i.unit:'')+(ty==='in'&&qty&&rate?' · Total: '+rs(qty*rate):'')};
+  $('#dlg form').oninput=sync;$('#dlg form').onchange=sync;sync();
+}
+function detail(id){
+  const i=item(id),d=$('#dlg'),mine=db.tx.filter(t=>t.item===id);
+  const out=r(mine.reduce((a,t)=>a+(t.type==='issue'?t.qty:t.type==='ret'?-t.qty:0),0));
+  d.innerHTML=`<div class="row"><h2>${esc(i.name)}</h2><button class="alt" data-act="close">✕</button></div><div class="card"><div class="big">${fmt(stock(id))} ${esc(i.unit)} available</div>${i.cat==='Equipment'?`<div>Issue par bahar: ${fmt(out)}</div>`:''}<div class="mut">${esc([i.cat,i.active,i.company,i.location,i.notes].filter(Boolean).join(' · '))}</div></div><div class="grid"><button data-act="itemtx" data-id="${id}" data-type="in">Stock aya</button><button data-act="itemtx" data-id="${id}" data-type="use">Istemal</button></div><button class="alt" data-act="edititem" data-id="${id}" style="width:100%;margin-top:9px">Item edit</button><h2>Is item ki history</h2>${sorted(mine).reverse().map(txCard).join('')||empty('Koi entry nahi')}`;
+  if(!d.open)d.showModal();d.scrollTop=0;
+}
+async function share(name,text,type){
+  const file=new File([text],name,{type});
+  if(navigator.canShare&&navigator.canShare({files:[file]})){try{await navigator.share({files:[file]});return true}catch(e){return false}}
+  const a=document.createElement('a');a.href=URL.createObjectURL(file);a.download=name;a.click();return true;
+}
+function csv(name,rows){const cell=v=>{let s=String(v??'');if(typeof v==='string'&&/^[=+\-@]/.test(s))s="'"+s;return '"'+s.replace(/"/g,'""')+'"'};share(name,'\ufeff'+rows.map(x=>x.map(cell).join(',')).join('\r\n'),'text/csv')}
+document.addEventListener('click',async e=>{
+  const b=e.target.closest('[data-act]');if(!b)return;const{act,id}=b.dataset;
+  if(loadError&&!['tab','restore','close'].includes(act))return alert('Pehle backup restore karein');
+  if(act==='tab'){tab=id;render();scrollTo(0,0)}
+  if(act==='cat'){cat=id;render()}
+  if(act==='close')$('#dlg').close();
+  if(act==='newitem')itemForm();
+  if(act==='edititem')itemForm(item(id));
+  if(act==='detail')detail(id);
+  if(act==='newtx')txForm(id);
+  if(act==='itemtx')txForm(b.dataset.type,null,id);
+  if(act==='edittx'){const t=db.tx.find(x=>x.id===id);txForm(t.type,t)}
+  if(act==='newseason')form('Naya season',[['name','Naam (e.g. Rabi 2026-27)','text',0,1],['from','Shuru','date',0,1],['to','Khatam','date',0,1]],{},o=>{if(o.to<o.from)return alert('Tareekh check karein'),false;const s={...o,id:uid()};if(!save({...db,seasons:[...db.seasons,s]}))return false;season=s.id;return true});
+  if(act==='delseason'&&confirm('Season hatayein?')&&save({...db,seasons:db.seasons.filter(s=>s.id!==season)})){season='';render()}
+  if(act==='csvreport')csv('stock-report.csv',[['Period','Item','Category','Unit','Carry in','Aya','Use','Zaya/return','Equipment net','Adjustment','Closing'],...reportRows().map(x=>[period().name,x.i.name,x.i.cat,x.i.unit,x.open,x.in,x.use,x.waste,x.equip,x.adj,x.close])]);
+  if(act==='csvtx'){const k=['date','type','qty','source','vendor','rate','pay','invoice','batch','expiry','useFor','target','plot','area','stage','method','purpose','person','notes'];csv('stock-history.csv',[['item','unit',...k],...sorted(db.tx).map(t=>[item(t.item).name,item(t.item).unit,...k.map(x=>x==='type'?TYPES[t.type]:t[x])])])}
+  if(act==='backup'){const next={...db,lastBackup:new Date().toISOString()};if(await share('farm-backup-'+today()+'.json',JSON.stringify(next),'application/json')){save(next);render()}}
+  if(act==='restore')$('#file').click();
+});
+document.addEventListener('input',e=>{if(e.target.id==='q'){q=e.target.value;$('#list').innerHTML=stockList()}if(e.target.id==='hq'){hq=e.target.value;$('#list').innerHTML=histList()}});
+document.addEventListener('change',async e=>{
+  if(e.target.id==='season'){season=e.target.value;render()}
+  if(e.target.id==='file'&&e.target.files[0]){try{
+    const n=JSON.parse(await e.target.files[0].text());
+    const ids=new Set(n.items.map(i=>i.id)),safe=x=>/^[a-z0-9]+$/.test(x);
+    if(!Array.isArray(n.seasons)||!n.items.every(i=>safe(i.id)&&i.name)||!n.seasons.every(s=>safe(s.id))||!n.tx.every(t=>safe(t.id)&&ids.has(t.item)&&t.type in SIGN&&typeof t.qty==='number'&&t.qty>0&&typeof t.date==='string'))throw 0;
+    if(confirm('Mojooda data is backup se replace ho jayega. Jari rakhein?')&&save({...blank(),...n})){loadError=false;season='';render()}
+  }catch(x){alert('Ye sahi backup file nahi hai')}}
+});
+render();
+if(navigator.storage&&navigator.storage.persist)navigator.storage.persist();
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
+</script>
+</body>
+</html>
